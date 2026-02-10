@@ -38,6 +38,18 @@ inline const char* getTadoStateName(TadoState state) {
 constexpr uint8_t TADO_MAX_ZONES = 8;
 
 /**
+ * @brief Tado device data (thermostat or sensor)
+ *
+ * Represents a physical Tado device. Used to get serial number for offset API.
+ */
+struct TadoDevice {
+    char serialNumber[24];      // Device serial (e.g., "VA1234567890")
+    char type[32];              // Device type (e.g., "RU02", "SU02")
+    float temperatureOffset;    // Current temperature offset value
+    bool isMeasuringDevice;     // True if this device controls the zone temp
+};
+
+/**
  * @brief Tado heating zone data from API
  *
  * Raw data from Tado API. Convert to UI TadoZone (in tado_control.h) for display.
@@ -51,6 +63,7 @@ struct TadoZoneData {
     bool heating;               // True if heating is active
     bool manualOverride;        // True if in manual mode (not schedule)
     uint8_t heatingPower;       // Heating power percentage (0-100)
+    TadoDevice device;          // Measuring device for this zone (for offset API)
 };
 
 /**

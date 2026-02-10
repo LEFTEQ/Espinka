@@ -13,17 +13,21 @@ namespace paperhome {
 struct AutoAdjustConfig {
     int32_t zoneId;             // Tado zone ID
     char zoneName[32];          // Zone name for logging
-    float targetTemp;           // User's desired room temperature
+    char deviceSerial[24];      // Device serial for offset API
+    float targetTemp;           // User's desired room temperature (for reference)
     float hysteresis;           // Temperature threshold (default 0.5°C)
     bool enabled;               // Auto-adjust enabled
-    float lastTadoTarget;       // Last target temp we set on Tado
+    float lastOffset;           // Last offset we set on Tado device
+    float lastTadoTemp;         // Last Tado temperature reading
     uint32_t lastAdjustTime;    // When we last adjusted Tado
     bool valid;                 // Config slot is in use
 
     AutoAdjustConfig() :
         zoneId(0), targetTemp(21.0f), hysteresis(0.5f),
-        enabled(false), lastTadoTarget(0.0f), lastAdjustTime(0), valid(false) {
+        enabled(false), lastOffset(0.0f), lastTadoTemp(0.0f),
+        lastAdjustTime(0), valid(false) {
         zoneName[0] = '\0';
+        deviceSerial[0] = '\0';
     }
 };
 
@@ -32,12 +36,14 @@ struct AutoAdjustConfig {
  */
 struct AutoAdjustStatus {
     int32_t zoneId;
+    char deviceSerial[24];      // Device serial for offset API
     bool enabled;
-    float targetTemp;           // User's desired temp
+    float targetTemp;           // User's desired temp (for reference)
     float esp32Temp;            // Current ESP32 sensor reading
-    float tadoTarget;           // Current Tado target we set
+    float tadoTemp;             // Current Tado sensor reading
+    float currentOffset;        // Current offset applied to device
     uint32_t lastAdjustTime;    // millis() of last adjustment
-    float adjustmentDelta;      // How much we adjusted (+/- or 0)
+    float offsetDelta;          // How much we adjusted offset (+/- or 0)
 };
 
 /**
@@ -46,14 +52,15 @@ struct AutoAdjustStatus {
 constexpr uint8_t AUTO_ADJUST_MAX_ZONES = 4;
 
 /**
- * @brief Tado auto-adjust control loop
+ * @brief Tado auto-adjust control loop using temperature offset API
  *
- * Uses ESP32's accurate temperature sensors (STCC4/BME688) to control
- * Tado thermostats instead of Tado's built-in sensors.
+ * Uses ESP32's accurate temperature sensors (STCC4/BME688) to calibrate
+ * Tado thermostats via the temperature offset API. This approach lets
+ * Tado's schedule continue working while using the ESP32 sensor.
  *
- * Algorithm (simple threshold):
- *   - If (targetTemp - currentTemp > hysteresis): Increase Tado target
- *   - If (currentTemp - targetTemp > hysteresis): Decrease Tado target
+ * Algorithm:
+ *   - Calculate offset = ESP32_temp - Tado_temp
+ *   - If |new_offset - last_offset| > hysteresis: Update offset on device
  *   - Otherwise: No adjustment needed
  *
  * The control loop runs every 5 minutes to avoid API rate limits.
@@ -63,14 +70,14 @@ constexpr uint8_t AUTO_ADJUST_MAX_ZONES = 4;
  *   autoAdjust.init();
  *
  *   // When zone mapping synced from server:
- *   autoAdjust.setConfig(zoneId, zoneName, targetTemp, enabled, hysteresis);
+ *   autoAdjust.setConfig(zoneId, zoneName, deviceSerial, targetTemp, enabled, hysteresis);
  *
  *   // In I/O loop (every 5 min):
- *   autoAdjust.update(currentTemp);
+ *   autoAdjust.update(esp32Temp, tadoZones);
  *
- *   // Set callback to actually adjust Tado
- *   autoAdjust.setAdjustCallback([](int32_t zoneId, float newTarget) {
- *       tadoService->setZoneTemperature(zoneId, newTarget);
+ *   // Set callback to set offset on Tado device
+ *   autoAdjust.setOffsetCallback([](const char* serial, float offset) {
+ *       tadoService->setDeviceOffset(serial, offset);
  *   });
  */
 class TadoAutoAdjust {
@@ -88,24 +95,27 @@ public:
      * @brief Run the control loop
      *
      * Call this periodically (e.g., every 5 minutes) with the current
-     * ESP32 temperature reading.
+     * ESP32 temperature and Tado zone data.
      *
-     * @param currentTemp Current temperature from ESP32 sensor (°C)
+     * @param esp32Temp Current temperature from ESP32 sensor (°C)
+     * @param zones Array of Tado zones with current temperatures
+     * @param zoneCount Number of zones in array
      */
-    void update(float currentTemp);
+    void update(float esp32Temp, const TadoZoneData* zones, uint8_t zoneCount);
 
     /**
      * @brief Set or update zone configuration
      *
      * @param zoneId Tado zone ID
      * @param zoneName Zone name for logging
-     * @param targetTemp User's desired room temperature
+     * @param deviceSerial Device serial number for offset API
+     * @param targetTemp User's desired room temperature (for reference)
      * @param enabled Enable auto-adjust for this zone
-     * @param hysteresis Temperature threshold (default 0.5°C)
+     * @param hysteresis Offset change threshold (default 0.5°C)
      * @return true if config was set, false if no slot available
      */
-    bool setConfig(int32_t zoneId, const char* zoneName, float targetTemp,
-                   bool enabled, float hysteresis = 0.5f);
+    bool setConfig(int32_t zoneId, const char* zoneName, const char* deviceSerial,
+                   float targetTemp, bool enabled, float hysteresis = 0.5f);
 
     /**
      * @brief Remove zone configuration
@@ -150,13 +160,13 @@ public:
     // Callbacks
 
     /**
-     * @brief Callback when Tado target needs adjustment
+     * @brief Callback when device offset needs adjustment
      *
-     * @param zoneId Zone ID
-     * @param newTarget New target temperature to set on Tado
+     * @param deviceSerial Device serial number
+     * @param offset New temperature offset to set on device
      */
-    using AdjustCallback = std::function<void(int32_t zoneId, float newTarget)>;
-    void setAdjustCallback(AdjustCallback callback) { _adjustCallback = callback; }
+    using OffsetCallback = std::function<void(const char* deviceSerial, float offset)>;
+    void setOffsetCallback(OffsetCallback callback) { _offsetCallback = callback; }
 
     /**
      * @brief Callback when status changes (for MQTT publishing)
@@ -168,7 +178,7 @@ public:
 
 private:
     AutoAdjustConfig _configs[AUTO_ADJUST_MAX_ZONES];
-    AdjustCallback _adjustCallback;
+    OffsetCallback _offsetCallback;
     StatusCallback _statusCallback;
 
     uint32_t _lastUpdateTime;
@@ -176,12 +186,9 @@ private:
     // Control interval (5 minutes)
     static constexpr uint32_t UPDATE_INTERVAL_MS = 5 * 60 * 1000;
 
-    // Min/max target temperature (Tado API limits)
-    static constexpr float MIN_TARGET_TEMP = 5.0f;
-    static constexpr float MAX_TARGET_TEMP = 25.0f;
-
-    // Temperature adjustment step
-    static constexpr float TEMP_STEP = 0.5f;
+    // Min/max temperature offset (Tado API limits)
+    static constexpr float MIN_OFFSET = -10.0f;
+    static constexpr float MAX_OFFSET = 10.0f;
 
     // NVS namespace
     static constexpr const char* NVS_NAMESPACE = "tado_auto";
@@ -193,13 +200,16 @@ private:
     int findConfigSlot(int32_t zoneId) const;
 
     /**
-     * @brief Calculate adjustment for a zone
+     * @brief Calculate offset for a zone
      *
      * @param config Zone configuration
-     * @param currentTemp Current ESP32 temperature
-     * @return New target temperature for Tado (0 = no change needed)
+     * @param esp32Temp Current ESP32 temperature
+     * @param tadoTemp Current Tado temperature reading
+     * @param newOffset Output: new offset value
+     * @return true if offset should be updated
      */
-    float calculateAdjustment(const AutoAdjustConfig& config, float currentTemp) const;
+    bool calculateOffset(const AutoAdjustConfig& config, float esp32Temp,
+                         float tadoTemp, float& newOffset) const;
 
     /**
      * @brief Load configurations from NVS

@@ -44,55 +44,67 @@ pio device monitor      # Serial (115200)
 
 | File | Purpose |
 |------|---------|
-| `src/main.cpp` | Entry point, WiFi, main loop, manager callbacks, MQTT command handling |
-| `src/display_manager.cpp` | GxEPD2 e-paper driver, partial refresh |
-| `src/hue_manager.cpp` | Philips Hue: SSDP discovery, auth, room polling |
-| `src/tado_manager.cpp` | Tado X: OAuth device flow, thermostat control |
-| `src/mqtt_manager.cpp` | MQTT: telemetry publishing, command receiving |
-| `src/homekit_manager.cpp` | HomeSpan: Apple Home integration, sensor exposure |
-| `src/ui_manager.cpp` | Stateless renderer for all screens |
-| `src/navigation_controller.cpp` | Navigation stack, input routing, screen transitions |
-| `src/input_handler.cpp` | Controller polling, edge detection, debouncing, haptics |
-| `src/controller_manager.cpp` | Xbox BLE connection, input events |
-| `src/sensor_manager.cpp` | STCC4 + BME688 I2C drivers, IAQ calculation, 48h ring buffer |
-| `src/power_manager.cpp` | Battery ADC, CPU frequency scaling |
-| `include/config.h` | Pins, WiFi, MQTT, HomeKit, Tado config |
-| `include/ui_state.h` | UIState struct, MainWindow enum, dirty flags |
-| `include/ring_buffer.h` | Templated ring buffer for sensor history |
+| `src/main.cpp` | Entry point, dual-core tasks, service callbacks |
+| `src/display/display_driver.cpp` | GxEPD2 e-paper driver |
+| `src/display/compositor.cpp` | Frame buffer and rendering pipeline |
+| `src/hue/hue_service.cpp` | Philips Hue: SSDP discovery, auth, room polling |
+| `src/tado/tado_service.cpp` | Tado X: OAuth device flow, HOPS API, offset API |
+| `src/tado/tado_auto_adjust.cpp` | ESP32 sensor-based Tado calibration via offset API |
+| `src/connectivity/mqtt_client.cpp` | MQTT: telemetry, Hue/Tado state publishing |
+| `src/connectivity/wifi_manager.cpp` | WiFi connection management |
+| `src/navigation/navigation_controller.cpp` | Screen switching logic |
+| `src/controller/xbox_driver.cpp` | Xbox BLE connection |
+| `src/controller/input_handler.cpp` | Controller polling, edge detection |
+| `src/input/input_batcher.cpp` | Input batching and rate limiting |
+| `src/sensors/sensor_manager.cpp` | STCC4 + BME688 manager, ring buffer |
+| `src/sensors/stcc4_driver.cpp` | STCC4 CO2 sensor driver |
+| `src/sensors/bme688_driver.cpp` | BME688 IAQ sensor driver |
+| `src/ui/status_bar.cpp` | Top status bar rendering |
+| `src/ui/screen.cpp` | Base screen class |
+| `src/ui/screens/*.cpp` | Individual screen implementations |
+| `include/core/config.h` | Pins, WiFi, MQTT, Tado config |
+| `include/core/service_queue.h` | Cross-core queue types and command queues |
+| `include/navigation/nav_types.h` | ScreenId, MainPage, SettingsPage enums |
 
 ### Architecture
 
 ```
-main.cpp
-    +-- displayManager        --> GxEPD2 (partial refresh capable)
-    +-- hueManager            --> Philips Hue HTTP API (SSDP, NVS creds)
-    +-- tadoManager           --> Tado X OAuth + API (HTTPS, NVS tokens)
-    +-- mqttManager           --> PubSubClient (telemetry, commands)
-    +-- homekitManager        --> HomeSpan (temp, humidity, CO2 sensors)
-    +-- uiManager             --> Stateless screen renderer (12 screen types)
-    +-- navController         --> Navigation stack, input routing
-    +-- inputHandler          --> Controller polling, haptics
-    +-- controllerManager     --> Xbox Series X BLE
-    +-- sensorManager         --> STCC4 + BME688 (1-min sampling, 2880 samples)
-    +-- powerManager          --> Battery + CPU (240MHz active, 80MHz idle)
+main.cpp (Dual-Core)
+    Core 0 (I/O Task):
+    +-- wifiManager           --> WiFi connection
+    +-- xboxDriver            --> Xbox Series X BLE
+    +-- inputHandler          --> Controller polling, InputQueue
+    +-- hueService            --> Philips Hue HTTP API (SSDP, NVS)
+    +-- tadoService           --> Tado X OAuth + HOPS API (NVS tokens)
+    +-- tadoAutoAdjust        --> ESP32 sensor-based Tado calibration (offset API)
+    +-- sensorManager         --> STCC4 + BME688 (30s sampling)
+    +-- mqttClient            --> PubSubClient (telemetry, Hue/Tado state)
+
+    Core 1 (UI Task):
+    +-- displayDriver         --> GxEPD2 e-paper
+    +-- compositor            --> Frame buffer rendering
+    +-- statusBar             --> Top status bar
+    +-- navController         --> Screen switching
+    +-- screens               --> HueDashboard, TadoControl, SensorDashboard, Settings*
+
+    Cross-Core Queues (ServiceDataQueue):
+    +-- serviceQueue          --> I/O -> UI data (status, rooms, zones, sensors)
+    +-- hueCommandQueue       --> UI -> I/O Hue commands
+    +-- tadoCommandQueue      --> UI -> I/O Tado commands
 ```
 
 ### UI Screens
 
 | Screen | Purpose | Navigation |
 |--------|---------|------------|
-| STARTUP | Initial boot screen | Auto-transitions |
-| DISCOVERING | Bridge discovery | Auto-transitions |
-| WAITING_FOR_BUTTON | "Press Hue link button" | Auto-transitions |
-| DASHBOARD | Hue room tiles (3x3 grid) | D-pad: navigate, A: room control, Menu: settings |
-| ROOM_CONTROL | Single room, brightness bar | A: toggle, B: back, LT/RT: brightness |
-| SETTINGS | General stats (page 0) | D-pad: switch page, B: back |
-| SETTINGS_HOMEKIT | HomeKit pairing QR (page 1) | D-pad: switch page, B: back |
-| SETTINGS_ACTIONS | Device actions (page 2) | D-pad: select action, A: execute, B: back |
-| SETTINGS_CONNECTIONS | Hue/Tado/MQTT status (page 3) | D-pad: select, A: connect/disconnect, B: back |
-| SENSOR_DASHBOARD | 5 metric panels (CO2/Temp/Humidity/IAQ/Pressure) | D-pad: select, A: detail, B: back |
-| SENSOR_DETAIL | Full-screen chart for one metric | D-pad: switch metric, B: back |
-| ERROR | Error display | - |
+| HUE_DASHBOARD | Hue room tiles (grid) | D-pad: navigate, A: toggle, LT/RT: brightness |
+| SENSOR_DASHBOARD | 5 metric panels | D-pad: select, A: detail, B: back |
+| TADO_CONTROL | Tado zone tiles | D-pad: navigate, LT/RT: temp adjust |
+| SETTINGS_INFO | Device stats | D-pad: navigate, B: back |
+| SETTINGS_TADO | Tado OAuth auth | A: start auth, B: back |
+| SETTINGS_HUE | Hue connection | A: reconnect, B: back |
+| SETTINGS_HOMEKIT | HomeKit QR | B: back |
+| SETTINGS_ACTIONS | Device actions | D-pad: select, A: execute, B: back |
 
 ### Controller Mapping
 
@@ -104,20 +116,19 @@ main.cpp
 | Y | Quick action: Sensors (from main windows) |
 | Menu | Quick action: Settings (from main windows) |
 | LT/RT | Adjust values (brightness in Hue, temperature in Tado) |
-| LB/RB | Cycle main windows (Dashboard / Sensors) |
+| LB/RB | Cycle main windows (Hue / Sensors / Tado) |
 
-### Key Config (config.h)
+### Key Config (include/core/config.h)
 
-| Constant | Value | Purpose |
-|----------|-------|---------|
-| `MQTT_BROKER` | paperhome.lovinka.com | MQTT server |
-| `MQTT_PORT` | 1884 | External port |
-| `HOMEKIT_SETUP_CODE` | 111-22-333 | Apple Home pairing code |
-| `SENSOR_SAMPLE_INTERVAL_MS` | 60000 | 1-min sensor sampling |
-| `SENSOR_BUFFER_SIZE` | 2880 | 48h history |
-| `HUE_POLL_INTERVAL_MS` | 5000 | Room state polling |
-| `TADO_POLL_INTERVAL_MS` | 60000 | Thermostat polling |
-| `TADO_SYNC_INTERVAL_MS` | 300000 | Sync sensor temp to Tado every 5 min |
+| Namespace | Constant | Value | Purpose |
+|-----------|----------|-------|---------|
+| `mqtt` | `BROKER` | paperhome.lovinka.com | MQTT server |
+| `mqtt` | `PORT` | 1884 | External port |
+| `sensors::stcc4` | `READ_INTERVAL_MS` | 30000 | Sensor read interval |
+| `sensors::stcc4` | `SAMPLE_INTERVAL_MS` | 60000 | History sample interval |
+| `hue` | `POLL_INTERVAL_MS` | 5000 | Room state polling |
+| `tado` | `POLL_INTERVAL_MS` | 60000 | Thermostat polling |
+| `tado` | `TOKEN_REFRESH_MS` | 540000 | OAuth token refresh (9 min) |
 
 ### Dependencies (platformio.ini)
 
@@ -132,43 +143,26 @@ main.cpp
 
 ### Sensor Data Structures
 
-**SensorSample struct** (`include/sensor_manager.h`):
-| Field | Type | Description |
-|-------|------|-------------|
-| `co2` | `uint16_t` | CO2 in ppm (STCC4) |
-| `temperature` | `int16_t` | Temp in centidegrees (STCC4) |
-| `humidity` | `uint16_t` | Humidity in centipercent (STCC4) |
-| `timestamp` | `uint32_t` | millis() when sampled |
-| `iaq` | `uint16_t` | Indoor Air Quality 0-500 (BME688) |
-| `pressure` | `uint16_t` | Pressure in Pa/10 (BME688) |
-| `gasResistance` | `float` | Gas resistance in Ohms (BME688) |
-| `iaqAccuracy` | `uint8_t` | 0-3 calibration level (BME688) |
-| `bme688Temperature` | `int16_t` | Temp in centidegrees (BME688) |
-| `bme688Humidity` | `uint16_t` | Humidity in centipercent (BME688) |
-
-**SensorManager accessors**:
-- `getCO2()`, `getTemperature()`, `getHumidity()` - STCC4 readings
-- `getIAQ()`, `getIAQAccuracy()`, `getPressure()`, `getGasResistance()` - BME688 readings
+**SensorManager accessors** (`include/sensors/sensor_manager.h`):
+- `getCO2()`, `getTemperature()`, `getHumidity()` - Primary readings (STCC4 preferred)
+- `getIAQ()`, `getIAQAccuracy()`, `getPressure()` - BME688 readings
 - `getBME688Temperature()`, `getBME688Humidity()` - BME688 temp/humidity
+- `getSTCC4Temperature()`, `getSTCC4Humidity()` - STCC4 temp/humidity
+- `isSTCC4Ready()`, `isBME688Ready()` - Sensor ready state
+- `getSTCC4State()`, `getBME688State()` - Sensor connection state enum
 
 ### Navigation Architecture
 
-**NavigationController** (`include/navigation_controller.h`):
-- Owns navigation stack (browser-like history)
-- Routes inputs to screen-specific handlers
-- Provides consistent button behavior
-- Manages screen transitions
+**NavigationController** (`include/navigation/navigation_controller.h`):
+- Manages screen switching via ScreenId enum
+- Handles Menu button for settings access
+- LB/RB for cycling main screens (Hue/Sensors/Tado)
 
-**InputHandler** (`include/input_handler.h`):
-- Polls controller (non-blocking)
-- Edge detection for buttons/D-pad
-- Debouncing for navigation
-- Immediate haptic feedback before routing
-
-**UIState** (`include/ui_state.h`):
-- Pure state struct (no FreeRTOS primitives)
-- Dirty flags for optimized rendering
-- Tracks current screen, selection indices, sensor data
+**Navigation Types** (`include/navigation/nav_types.h`):
+- `MainPage` enum: HUE_DASHBOARD, SENSOR_DASHBOARD, TADO_CONTROL
+- `SettingsPage` enum: DEVICE_INFO, TADO, HUE, HOMEKIT, ACTIONS
+- `ScreenId` enum: All screen identifiers
+- `NavEvent` enum: Navigation event types
 
 ## API (`apps/api/`)
 
@@ -183,7 +177,7 @@ NestJS + Fastify + TypeORM + PostgreSQL/TimescaleDB.
 | telemetry | Sensor data storage (TimescaleDB), aggregation | `modules/telemetry/` |
 | commands | Device commands (reboot, Hue/Tado control) | `modules/commands/` |
 | hue | Hue room state storage | `modules/hue/` |
-| tado | Tado room state storage | `modules/tado/` |
+| tado | Tado room state storage, zone mapping | `modules/tado/` |
 | mqtt | MQTT broker integration | `modules/mqtt/` |
 | websocket | Real-time WebSocket updates | `modules/websocket/` |
 
@@ -198,6 +192,7 @@ NestJS + Fastify + TypeORM + PostgreSQL/TimescaleDB.
 | TelemetryHourly | Hourly aggregated telemetry (min/max/avg) |
 | HueState | Hue room snapshots |
 | TadoState | Tado room snapshots |
+| TadoZoneMapping | ESP32 sensor to Tado zone mapping for auto-adjust |
 | Command | Device commands queue |
 
 ### MQTT Topics (`packages/shared/src/constants/mqtt-topics.ts`)
@@ -247,6 +242,8 @@ GET  /hue/:deviceId       # Get Hue room states
 POST /hue/:deviceId/room/:roomId  # Control Hue room
 GET  /tado/:deviceId      # Get Tado room states
 POST /tado/:deviceId/room/:roomId # Control Tado room
+GET  /tado/:deviceId/zone-mappings  # Get zone mappings
+POST /tado/:deviceId/zone-mappings  # Create/update zone mapping
 ```
 
 ## Web (`apps/web/`)
@@ -271,12 +268,25 @@ React 19 + Vite + TailwindCSS 4 + React Router 6 + React Query.
 | `src/App.tsx` | Routes, ProtectedRoute wrapper |
 | `src/context/auth-context.tsx` | Auth state, JWT storage |
 | `src/context/toast-context.tsx` | Toast notifications |
-| `src/hooks/` | React Query hooks for API calls, WebSocket |
+| `src/hooks/use-devices.ts` | Device CRUD hooks |
+| `src/hooks/use-realtime-updates.ts` | WebSocket real-time updates |
+| `src/hooks/use-zone-mappings.ts` | Tado zone mapping hooks |
 | `src/components/ui/` | UI components (Card, Button, Badge, etc.) |
-| `src/components/widgets/` | Dashboard widgets (SensorWidget, HueWidget, TadoWidget) |
+| `src/components/widgets/` | Dashboard widgets |
 | `src/components/layout/` | Layout components (TopNavLayout, backgrounds) |
 | `src/pages/` | Page components |
 | `src/styles.css` | Global styles, sensor-grid layout, glassmorphism |
+
+### Widgets
+
+| Widget | Purpose |
+|--------|---------|
+| `sensor-widget.tsx` | Unified sensor metric display |
+| `hue-widget.tsx` | Hue room control |
+| `tado-widget.tsx` | Tado zone control |
+| `device-summary-card.tsx` | Device overview card |
+| `stat-card.tsx` | Statistics card |
+| `zone-mapping-section.tsx` | Sensor Calibration - ESP32 to Tado offset config |
 
 ### Dashboard Architecture
 
@@ -309,19 +319,12 @@ Fixed 4x3 bento grid with CSS Grid positioning.
 +------------------+--------+--------+
 ```
 
-Grid classes:
-- `.sensor-grid` - Container (4 cols, 3 rows)
-- `.sensor-grid-co2` - Spans cols 1-2, rows 1-2
-- `.sensor-grid-temp-stcc4`, `.sensor-grid-temp-bme688` - Col 3-4, row 1
-- `.sensor-grid-humid-stcc4`, `.sensor-grid-humid-bme688` - Col 3-4, row 2
-- `.sensor-grid-pressure` - Spans cols 1-2, row 3
-- `.sensor-grid-battery`, `.sensor-grid-iaq` - Col 3-4, row 3
-
 ### Real-Time Updates
 
 The dashboard uses WebSocket for real-time telemetry updates:
 - `useRealtimeUpdates()` hook connects to WebSocket gateway
-- `useLatestTelemetry()` provides real-time sensor values
+- WebSocket path: `/ws` with JWT token auth
+- Events: `telemetry`, `status`, `hue_state`, `tado_state`, `notification`, `command_ack`
 - React Query caches are invalidated on WebSocket messages
 
 ## Infrastructure
@@ -357,14 +360,13 @@ pnpm generate-api       # Generate API client from OpenAPI spec
 
 ## State Machines
 
-| Manager | States |
+| Service | States |
 |---------|--------|
-| HueManager | DISCONNECTED -> DISCOVERING -> WAITING_FOR_BUTTON -> CONNECTED |
-| TadoManager | DISCONNECTED -> AWAITING_AUTH -> AUTHENTICATING -> CONNECTED |
-| ControllerManager | DISCONNECTED -> SCANNING -> CONNECTED -> ACTIVE |
+| HueService | DISCONNECTED -> DISCOVERING -> WAITING_FOR_BUTTON -> CONNECTED |
+| TadoService | DISCONNECTED -> AWAITING_AUTH -> AUTHENTICATING -> VERIFYING -> CONNECTED |
+| XboxDriver | DISCONNECTED -> SCANNING -> CONNECTED |
 | SensorManager | DISCONNECTED -> INITIALIZING -> WARMING_UP -> ACTIVE -> ERROR |
-| MqttManager | DISCONNECTED -> CONNECTING -> CONNECTED |
-| PowerManager | USB_POWERED or BATTERY_ACTIVE <-> BATTERY_IDLE |
+| MqttClient | (reconnects automatically on disconnect) |
 
 ## MQTT Commands
 
@@ -379,17 +381,19 @@ Commands sent from server to device via `paperhome/{deviceId}/command` topic:
 
 ## Gotchas
 
-- WiFi credentials hardcoded in `config.h`
+- WiFi credentials in `include/core/config.h`
 - Hue credentials: NVS namespace "hue"
-- Tado tokens: NVS namespace "tado"
-- BME688 IAQ baseline: NVS namespace (auto-saved hourly)
-- HomeKit pairing: NVS managed by HomeSpan
+- Tado tokens: NVS namespace "tado" (NO Basic auth for token refresh!)
+- Tado auto-adjust configs: NVS namespace "tado_auto"
+- BME688 BSEC state: NVS namespace "bsec" (auto-saved every 4 hours)
 - Display power must be enabled (GPIO 47) before init
 - STCC4 sensor requires 2-hour warmup for accurate CO2
 - BME688 IAQ requires ~5 hours for full calibration (accuracy 0->3)
-- Ring buffer uses ~46KB RAM (2880 samples x 16 bytes with BME688 fields)
 - Controller: press Xbox button to start BLE scanning
-- Dashboard shows separate widgets for STCC4 and BME688 temperature/humidity
-- Settings has 4 pages: General, HomeKit, Actions, Connections
-- Tado auth flow is initiated from Settings > Connections page
+- Tado auth flow is initiated from Settings > Tado page
+- Tado HOPS API uses `sensorDataPoints.insideTemperature.value` (not `currentTemperature`)
+- Tado auto-adjust uses offset API (calibration), NOT setpoint changes - preserves schedules
+- Tado offset API requires device serial from `fetchDevices()` endpoint
+- Hue/Tado states now published to MQTT on state change
 - WebSocket connection required for real-time dashboard updates
+- TadoZoneData (API struct) vs TadoZone (UI struct) - convert in callback

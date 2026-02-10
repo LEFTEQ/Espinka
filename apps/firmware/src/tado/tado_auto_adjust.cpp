@@ -1,12 +1,13 @@
 #include "tado/tado_auto_adjust.h"
 #include <Preferences.h>
 #include <stdarg.h>
+#include <cmath>
 #include "core/config.h"
 
 namespace paperhome {
 
 TadoAutoAdjust::TadoAutoAdjust()
-    : _adjustCallback(nullptr)
+    : _offsetCallback(nullptr)
     , _statusCallback(nullptr)
     , _lastUpdateTime(0) {
     // Initialize all config slots as invalid
@@ -27,7 +28,7 @@ void TadoAutoAdjust::init() {
     }
 }
 
-void TadoAutoAdjust::update(float currentTemp) {
+void TadoAutoAdjust::update(float esp32Temp, const TadoZoneData* zones, uint8_t zoneCount) {
     uint32_t now = millis();
 
     // Only run control loop at configured interval
@@ -44,36 +45,61 @@ void TadoAutoAdjust::update(float currentTemp) {
             continue;
         }
 
-        // Calculate adjustment
-        float newTarget = calculateAdjustment(config, currentTemp);
+        // Skip if no device serial configured
+        if (strlen(config.deviceSerial) == 0) {
+            logf("Zone %s: No device serial configured, skipping", config.zoneName);
+            continue;
+        }
 
-        if (newTarget > 0) {
-            // Need to adjust Tado target
-            logf("Zone %s (ID: %ld): ESP32=%.1f°C, Target=%.1f°C, Tado->%.1f°C",
-                 config.zoneName, config.zoneId, currentTemp, config.targetTemp, newTarget);
+        // Find matching Tado zone to get current temperature
+        float tadoTemp = 0;
+        bool zoneFound = false;
+        for (uint8_t z = 0; z < zoneCount; z++) {
+            if (zones[z].id == config.zoneId) {
+                tadoTemp = zones[z].currentTemp;
+                zoneFound = true;
+                break;
+            }
+        }
+
+        if (!zoneFound || tadoTemp == 0) {
+            logf("Zone %s: No Tado temperature data available", config.zoneName);
+            continue;
+        }
+
+        // Calculate new offset
+        float newOffset;
+        if (calculateOffset(config, esp32Temp, tadoTemp, newOffset)) {
+            // Need to adjust offset
+            float oldOffset = config.lastOffset;
+            logf("Zone %s: ESP32=%.1f°C, Tado=%.1f°C, Offset: %.1f -> %.1f°C",
+                 config.zoneName, esp32Temp, tadoTemp, oldOffset, newOffset);
 
             // Update last values
-            config.lastTadoTarget = newTarget;
+            config.lastOffset = newOffset;
+            config.lastTadoTemp = tadoTemp;
             config.lastAdjustTime = now;
 
             // Save to NVS (to survive reboot)
             saveToNVS();
 
-            // Call callback to actually adjust Tado
-            if (_adjustCallback) {
-                _adjustCallback(config.zoneId, newTarget);
+            // Call callback to set offset on device
+            if (_offsetCallback) {
+                _offsetCallback(config.deviceSerial, newOffset);
             }
 
             // Publish status update
             if (_statusCallback) {
                 AutoAdjustStatus status;
                 status.zoneId = config.zoneId;
+                strncpy(status.deviceSerial, config.deviceSerial, sizeof(status.deviceSerial) - 1);
                 status.enabled = config.enabled;
                 status.targetTemp = config.targetTemp;
-                status.esp32Temp = currentTemp;
-                status.tadoTarget = newTarget;
+                status.esp32Temp = esp32Temp;
+                status.tadoTemp = tadoTemp;
+                status.currentOffset = newOffset;
                 status.lastAdjustTime = now;
-                status.adjustmentDelta = newTarget - config.lastTadoTarget;
+                status.offsetDelta = newOffset - oldOffset;
                 _statusCallback(status);
             }
         } else {
@@ -81,20 +107,22 @@ void TadoAutoAdjust::update(float currentTemp) {
             if (_statusCallback) {
                 AutoAdjustStatus status;
                 status.zoneId = config.zoneId;
+                strncpy(status.deviceSerial, config.deviceSerial, sizeof(status.deviceSerial) - 1);
                 status.enabled = config.enabled;
                 status.targetTemp = config.targetTemp;
-                status.esp32Temp = currentTemp;
-                status.tadoTarget = config.lastTadoTarget;
+                status.esp32Temp = esp32Temp;
+                status.tadoTemp = tadoTemp;
+                status.currentOffset = config.lastOffset;
                 status.lastAdjustTime = config.lastAdjustTime;
-                status.adjustmentDelta = 0;
+                status.offsetDelta = 0;
                 _statusCallback(status);
             }
         }
     }
 }
 
-bool TadoAutoAdjust::setConfig(int32_t zoneId, const char* zoneName, float targetTemp,
-                                bool enabled, float hysteresis) {
+bool TadoAutoAdjust::setConfig(int32_t zoneId, const char* zoneName, const char* deviceSerial,
+                                float targetTemp, bool enabled, float hysteresis) {
     int slot = findConfigSlot(zoneId);
 
     if (slot < 0) {
@@ -116,18 +144,20 @@ bool TadoAutoAdjust::setConfig(int32_t zoneId, const char* zoneName, float targe
     config.zoneId = zoneId;
     strncpy(config.zoneName, zoneName, sizeof(config.zoneName) - 1);
     config.zoneName[sizeof(config.zoneName) - 1] = '\0';
+
+    // Copy device serial if provided
+    if (deviceSerial && strlen(deviceSerial) > 0) {
+        strncpy(config.deviceSerial, deviceSerial, sizeof(config.deviceSerial) - 1);
+        config.deviceSerial[sizeof(config.deviceSerial) - 1] = '\0';
+    }
+
     config.targetTemp = targetTemp;
     config.hysteresis = hysteresis;
     config.enabled = enabled;
     config.valid = true;
 
-    // If this is a new config, initialize last values
-    if (config.lastTadoTarget == 0) {
-        config.lastTadoTarget = targetTemp;
-    }
-
-    logf("Config set: Zone %s (ID: %ld), Target=%.1f°C, Enabled=%s, Hysteresis=%.1f°C",
-         config.zoneName, config.zoneId, config.targetTemp,
+    logf("Config set: Zone %s (ID: %ld), Device=%s, Enabled=%s, Hysteresis=%.1f°C",
+         config.zoneName, config.zoneId, config.deviceSerial,
          config.enabled ? "yes" : "no", config.hysteresis);
 
     saveToNVS();
@@ -171,12 +201,14 @@ bool TadoAutoAdjust::getStatus(int32_t zoneId, float currentTemp, AutoAdjustStat
     }
 
     status.zoneId = config->zoneId;
+    strncpy(status.deviceSerial, config->deviceSerial, sizeof(status.deviceSerial) - 1);
     status.enabled = config->enabled;
     status.targetTemp = config->targetTemp;
     status.esp32Temp = currentTemp;
-    status.tadoTarget = config->lastTadoTarget;
+    status.tadoTemp = config->lastTadoTemp;
+    status.currentOffset = config->lastOffset;
     status.lastAdjustTime = config->lastAdjustTime;
-    status.adjustmentDelta = 0;
+    status.offsetDelta = 0;
 
     return true;
 }
@@ -190,48 +222,34 @@ int TadoAutoAdjust::findConfigSlot(int32_t zoneId) const {
     return -1;
 }
 
-float TadoAutoAdjust::calculateAdjustment(const AutoAdjustConfig& config, float currentTemp) const {
-    float targetTemp = config.targetTemp;
+bool TadoAutoAdjust::calculateOffset(const AutoAdjustConfig& config, float esp32Temp,
+                                      float tadoTemp, float& newOffset) const {
     float hysteresis = config.hysteresis;
-    float lastTarget = config.lastTadoTarget;
+    float lastOffset = config.lastOffset;
 
-    // Calculate difference
-    float diff = targetTemp - currentTemp;
+    // Calculate what offset would make Tado read the same as ESP32
+    // If ESP32 reads 22°C and Tado reads 20°C:
+    //   offset = ESP32 - Tado = 22 - 20 = +2
+    //   Tado will then show 20 + 2 = 22°C
+    float calculatedOffset = esp32Temp - tadoTemp;
 
-    // If room is too cold (below target - hysteresis)
-    if (diff > hysteresis) {
-        // Room is too cold, increase Tado target
-        // Calculate new target: current target + step (but not beyond reason)
-        float newTarget = lastTarget + TEMP_STEP;
-
-        // Clamp to Tado limits
-        if (newTarget > MAX_TARGET_TEMP) {
-            newTarget = MAX_TARGET_TEMP;
-        }
-
-        // Only adjust if actually different
-        if (newTarget != lastTarget) {
-            return newTarget;
-        }
+    // Clamp to Tado limits (-10 to +10)
+    if (calculatedOffset < MIN_OFFSET) {
+        calculatedOffset = MIN_OFFSET;
     }
-    // If room is too hot (above target + hysteresis)
-    else if (diff < -hysteresis) {
-        // Room is too hot, decrease Tado target
-        float newTarget = lastTarget - TEMP_STEP;
+    if (calculatedOffset > MAX_OFFSET) {
+        calculatedOffset = MAX_OFFSET;
+    }
 
-        // Clamp to Tado limits
-        if (newTarget < MIN_TARGET_TEMP) {
-            newTarget = MIN_TARGET_TEMP;
-        }
-
-        // Only adjust if actually different
-        if (newTarget != lastTarget) {
-            return newTarget;
-        }
+    // Only update if change exceeds hysteresis
+    float offsetChange = calculatedOffset - lastOffset;
+    if (fabsf(offsetChange) > hysteresis) {
+        newOffset = calculatedOffset;
+        return true;
     }
 
     // No adjustment needed
-    return 0;
+    return false;
 }
 
 void TadoAutoAdjust::loadFromNVS() {

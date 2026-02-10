@@ -4,15 +4,17 @@
 
 ## Find It Fast
 
-| Looking for...              | Go to                                        |
-|-----------------------------|----------------------------------------------|
-| Service class               | `src/tado/tado_service.cpp`                  |
-| Header/interface            | `include/tado/tado_service.h`                |
-| Types (TadoZone, TadoState) | `include/tado/tado_types.h`                  |
-| Queue message types         | `include/core/task_queue.h`                  |
-| Config constants            | `include/core/config.h` -> `namespace tado`  |
-| I/O task integration        | `src/main.cpp:229-257` (init), `:411-431` (cmd processing) |
-| UI rendering                | `src/main.cpp:739-832` (Tado page)           |
+| Looking for...                   | Go to                                        |
+|----------------------------------|----------------------------------------------|
+| Service class                    | `src/tado/tado_service.cpp`                  |
+| Header/interface                 | `include/tado/tado_service.h`                |
+| Types (TadoZoneData, TadoDevice) | `include/tado/tado_types.h`                  |
+| Auto-adjust class                | `src/tado/tado_auto_adjust.cpp`              |
+| Auto-adjust header               | `include/tado/tado_auto_adjust.h`            |
+| Queue message types              | `include/core/service_queue.h`               |
+| Config constants                 | `include/core/config.h` -> `namespace tado`  |
+| I/O task integration             | `src/main.cpp` - search `tadoService`        |
+| UI screen                        | `src/ui/screens/tado_control.cpp`            |
 
 ## Architecture Overview
 
@@ -89,7 +91,7 @@ Device                          Tado Auth Server                  User
 
 ### Authentication Code
 
-**Step 1: Request Device Code** (`tado_service.cpp:188-237`)
+**Step 1: Request Device Code** (`requestDeviceCode()`)
 
 ```cpp
 String body = "client_id=" + String(CLIENT_ID) + "&scope=offline_access";
@@ -97,7 +99,7 @@ String body = "client_id=" + String(CLIENT_ID) + "&scope=offline_access";
 // Response: device_code, user_code, verification_uri_complete, expires_in
 ```
 
-**Step 2: Poll for Token** (`tado_service.cpp:239-284`)
+**Step 2: Poll for Token** (`pollForToken()`)
 
 ```cpp
 String body = "client_id=" + String(CLIENT_ID) +
@@ -108,7 +110,7 @@ String body = "client_id=" + String(CLIENT_ID) +
 // Handle: authorization_pending, slow_down, expired_token
 ```
 
-**Step 3: Token Refresh** (`tado_service.cpp:286-317`)
+**Step 3: Token Refresh** (`refreshAccessToken()`)
 
 ```cpp
 // CRITICAL: NO Authorization header! Just form-encoded body.
@@ -139,12 +141,9 @@ This is handled in `httpsPost()` which defaults to form-urlencoded without auth 
 |---------------|-----|---------|
 | `tado` | `access` | Access token (JWT, ~10 min expiry) |
 | `tado` | `refresh` | Refresh token (long-lived) |
-| `tado` | `home_id` | Cached home ID |
+| `home_id` | `home_id` | Cached home ID |
 
-Code locations:
-- `loadTokens()`: `tado_service.cpp:517-529`
-- `saveTokens()`: `tado_service.cpp:532-547`
-- `clearTokens()`: `tado_service.cpp:549-566`
+Functions: `loadTokens()`, `saveTokens()`, `clearTokens()` in `tado_service.cpp`
 
 ## State Machine
 
@@ -192,25 +191,41 @@ Code locations:
 | `CONNECTED` | Authenticated, polling zones |
 | `ERROR` | Auth failed, needs manual intervention |
 
-## Zone Data Structure
+## Zone Data Structures
 
+**TadoDevice** (device info for offset API - `include/tado/tado_types.h`):
 ```cpp
-struct TadoZone {
+struct TadoDevice {
+    char serialNumber[24];      // Device serial (e.g., "VA1234567890")
+    char type[32];              // Device type (e.g., "RU02", "SU02")
+    float temperatureOffset;    // Current temperature offset value
+    bool isMeasuringDevice;     // True if this device controls the zone temp
+};
+```
+
+**TadoZoneData** (API layer - `include/tado/tado_types.h`):
+```cpp
+struct TadoZoneData {
     int32_t id;              // Zone ID (e.g., 1, 2, 3)
     char name[32];           // Zone name (e.g., "Living Room")
     float currentTemp;       // Current temperature from Tado sensor
     float targetTemp;        // Target/setpoint temperature
+    float humidity;          // Humidity percentage from Tado sensor
     bool heating;            // True if heating is active (valve open)
     bool manualOverride;     // True if in manual mode (not schedule)
     uint8_t heatingPower;    // Heating power percentage (0-100)
+    TadoDevice device;       // Measuring device for offset API
 };
 ```
+
+**TadoZone** (UI layer - `include/ui/screens/tado_control.h`):
+UI-friendly version for display. Converted from TadoZoneData in I/O task callback before sending via ServiceDataQueue.
 
 **Max zones**: `TADO_MAX_ZONES = 8`
 
 ## API Integration
 
-### Zone Polling (`fetchZones()` at `tado_service.cpp:347-439`)
+### Zone Polling (`fetchZones()`)
 
 ```
 GET https://hops.tado.com/homes/{homeId}/rooms
@@ -229,7 +244,7 @@ Polling interval: `POLL_INTERVAL_MS = 60000` (1 minute)
 
 ### Temperature Control
 
-**Set Temperature** (`sendManualControl()` at `tado_service.cpp:475-502`)
+**Set Temperature** (`sendManualControl()`)
 
 ```
 POST https://hops.tado.com/homes/{homeId}/rooms/{zoneId}/manualControl
@@ -248,108 +263,147 @@ Content-Type: application/json
 }
 ```
 
-**Resume Schedule** (`sendResumeSchedule()` at `tado_service.cpp:504-515`)
+**Resume Schedule** (`sendResumeSchedule()`)
 
 ```
 DELETE https://hops.tado.com/homes/{homeId}/rooms/{zoneId}/manualControl
 Authorization: Bearer {access_token}
 ```
 
+### Temperature Offset API (for Auto-Adjust)
+
+The offset API calibrates Tado's temperature sensor using ESP32's more accurate readings.
+This approach lets Tado's schedule continue working correctly.
+
+**Get Device Information** (`fetchDevices()`)
+
+Called on connect to populate `TadoZoneData.device` with serial numbers.
+
+```
+GET https://hops.tado.com/homes/{homeId}/roomsAndDevices
+Authorization: Bearer {access_token}
+
+Response:
+{
+    "rooms": [{
+        "id": 1,
+        "name": "Living Room",
+        "devices": [{
+            "serialNo": "VA1234567890",
+            "deviceType": "RU02",
+            "temperatureOffset": 0.0,
+            "isMeasuringDevice": true
+        }]
+    }]
+}
+```
+
+**Set Device Offset** (`setDeviceOffset()`)
+
+```
+PATCH https://hops.tado.com/homes/{homeId}/roomsAndDevices/devices/{deviceSerial}
+Authorization: Bearer {access_token}
+Content-Type: application/json
+
+{
+    "temperatureOffset": 2.5
+}
+```
+
+**Offset calculation** (in TadoAutoAdjust):
+```
+offset = ESP32_temp - Tado_temp
+```
+
+Example: ESP32 reads 22°C, Tado reads 20°C -> offset = +2°C -> Tado shows 22°C
+
+- Offset range: -10 to +10°C (clamped in `setDeviceOffset()`)
+- Hysteresis: 0.5°C default (only update if change > hysteresis)
+- Update interval: 5 minutes (`UPDATE_INTERVAL_MS`)
+
 ## Cross-Core Communication
 
-### I/O to UI (Zone Updates)
+### I/O to UI (Zone Updates via ServiceQueue)
 
 ```cpp
 // In I/O task - when zones callback fires
 tadoService->setZonesCallback([]() {
-    for (uint8_t i = 0; i < tadoService->getZoneCount(); i++) {
-        const TadoZone& zone = tadoService->getZone(i);
-        TadoZoneUpdate update = {
-            .zoneId = zone.id,
-            .currentTemp = zone.currentTemp,
-            .targetTemp = zone.targetTemp,
-            .heating = zone.heating
-        };
-        strncpy(update.name, zone.name, sizeof(update.name) - 1);
-        tadoQueue.send(update);
-    }
+    sendTadoZonesToUI();  // Converts TadoZoneData -> TadoZone and sends via serviceQueue
 });
 ```
 
-Queue: `TaskQueue<TadoZoneUpdate, 8> tadoQueue`
-
-### UI to I/O (Commands)
+### UI to I/O (Commands via TadoCommandQueue)
 
 ```cpp
 // In UI task - when user adjusts temperature
-TadoCommand cmd = {
-    .type = TadoCommand::Type::ADJUST_TEMPERATURE,
-    .zoneId = zone.id,
-    .temperature = 0.5f  // delta: +0.5C
-};
-tadoCmdQueue.send(cmd);
+tadoCommandQueue.send(TadoCommand::adjustTemp(zoneId, 0.5f));  // +0.5C
 
 // In I/O task - process commands
 TadoCommand tadoCmd;
-while (tadoCmdQueue.receive(tadoCmd, 0)) {
-    if (tadoService->isConnected()) {
-        switch (tadoCmd.type) {
-            case TadoCommand::Type::SET_TEMPERATURE:
-                tadoService->setZoneTemperature(tadoCmd.zoneId, tadoCmd.temperature);
-                break;
-            case TadoCommand::Type::ADJUST_TEMPERATURE:
-                tadoService->adjustZoneTemperature(tadoCmd.zoneId, tadoCmd.temperature);
-                break;
-            case TadoCommand::Type::RESUME_SCHEDULE:
-                tadoService->resumeSchedule(tadoCmd.zoneId);
-                break;
-        }
+while (tadoCommandQueue.receive(tadoCmd)) {
+    switch (tadoCmd.type) {
+        case TadoCommandType::SET_TEMPERATURE:
+            tadoService->setZoneTemperature(tadoCmd.zoneId, tadoCmd.value);
+            break;
+        case TadoCommandType::ADJUST_TEMPERATURE:
+            tadoService->adjustZoneTemperature(tadoCmd.zoneId, tadoCmd.value);
+            break;
+        case TadoCommandType::RESUME_SCHEDULE:
+            tadoService->resumeSchedule(tadoCmd.zoneId);
+            break;
+        case TadoCommandType::START_AUTH:
+            tadoService->startAuth();
+            break;
+        case TadoCommandType::SET_AUTO_ADJUST:
+            tadoAutoAdjust->setConfig(tadoCmd.zoneId, ...);
+            break;
     }
 }
 ```
 
-Queue: `TaskQueue<TadoCommand, 4> tadoCmdQueue`
-
 ### Command Types
 
-| Type | Description | temperature field |
-|------|-------------|-------------------|
+| Type | Description | value field |
+|------|-------------|-------------|
+| `START_AUTH` | Start OAuth device flow | Unused |
 | `SET_TEMPERATURE` | Set absolute temperature | Target temp (e.g., 21.0) |
 | `ADJUST_TEMPERATURE` | Adjust by delta | Delta (e.g., +0.5 or -0.5) |
 | `RESUME_SCHEDULE` | Cancel manual override | Unused |
+| `SET_AUTO_ADJUST` | Configure ESP32 auto-adjust | Target temp |
+| `SYNC_MAPPING` | Sync zone mapping config | Target temp |
 
 ## MQTT Integration
 
-### Incoming Commands
+### Outgoing State
 
-MQTT commands are received on topic `paperhome/{deviceId}/command`:
+Tado zone states are published via MQTT on topic `paperhome/{deviceId}/tado/state`:
 
 ```cpp
-case CommandType::TADO_SET_TEMP: {
-    JsonDocument doc;
-    deserializeJson(doc, cmd.payload);
-    TadoCommand tadoCmd = {
-        .type = TadoCommand::Type::SET_TEMPERATURE,
-        .zoneId = doc["zoneId"] | 0,
-        .temperature = doc["temperature"] | 21.0f
-    };
-    tadoCmdQueue.send(tadoCmd);
-    mqttClient->acknowledgeCommand(cmd.commandId, true);
-    break;
+// In sendTadoZonesToUI() - publishes whenever zones change
+String json = "[";
+for (uint8_t i = 0; i < count; i++) {
+    json += "{\"id\":" + String(zones[i].id) + ",";
+    json += "\"name\":\"" + String(zones[i].name) + "\",";
+    json += "\"currentTemp\":" + String(zones[i].currentTemp, 1) + ",";
+    json += "\"targetTemp\":" + String(zones[i].targetTemp, 1) + ",";
+    json += "\"humidity\":" + String(zones[i].humidity, 0) + ",";
+    json += "\"isHeating\":" + String(zones[i].heating ? "true" : "false") + ",";
+    json += "\"heatingPower\":" + String(zones[i].heatingPower) + "}";
 }
+json += "]";
+mqttClient->publishTadoState(json);
 ```
 
-Expected payload:
+### Incoming Commands
+
+MQTT commands received on topic `paperhome/{deviceId}/command` with type `TADO_SET_TEMP`:
+
 ```json
 {
     "zoneId": 1,
     "temperature": 22.0
 }
 ```
-
-### Outgoing State
-
-Tado zone states can be published via MQTT on topic `paperhome/{deviceId}/tado/state`.
 
 ## Configuration Constants
 
@@ -400,28 +454,67 @@ On startup, if tokens exist but verification fails:
 | Input | Action |
 |-------|--------|
 | D-pad Up/Down | Navigate zones |
-| LB/RB | Switch to Tado page |
+| LB/RB | Switch main page (Hue/Tado/Sensors) |
 | A | Resume schedule (cancel override) |
 | LT | Decrease temperature (-0.5C) |
 | RT | Increase temperature (+0.5C) |
 
-### Tado Page Rendering (`renderTadoPage()` at `main.cpp:739-832`)
+### Tado Control Screen (`src/ui/screens/tado_control.cpp`)
 
-Layout: 2-column grid, 225x100px cards
-
-Card contents:
-- Zone name + heating indicator (*)
+Layout: 2-column grid with zone cards showing:
+- Zone name + heating indicator
 - Current temp -> Target temp
-- Temperature progress bar (15-30C range) with target marker
+- Heating power bar
 - Status text: "Heating" / "At target" / "Idle"
 
-### Tado Auth Screen (`renderTadoAuth()` at `main.cpp:1145-1186`)
+### Tado Settings Screen (`src/ui/screens/settings_tado.cpp`)
 
-Displays:
-- QR code (placeholder)
-- URL: `tado.com/link`
-- User code: `XXXX-XXXX`
+For OAuth device flow authentication:
+- Shows QR code placeholder
+- URL: verification_uri_complete from API
+- User code display
 - Expiration timer
+
+## TadoAutoAdjust
+
+ESP32 sensor-based temperature calibration (`src/tado/tado_auto_adjust.cpp`).
+
+**How it works:**
+1. ESP32 sensor (STCC4/BME688) provides accurate room temperature
+2. TadoAutoAdjust calculates offset = ESP32_temp - Tado_temp
+3. Offset is sent to Tado device via HOPS API
+4. Tado schedule continues working with corrected readings
+
+**Key structures** (`include/tado/tado_auto_adjust.h`):
+
+| Struct | Purpose |
+|--------|---------|
+| `AutoAdjustConfig` | Per-zone config (zoneId, deviceSerial, hysteresis, enabled) |
+| `AutoAdjustStatus` | Status for MQTT publishing (temps, offset, lastAdjustTime) |
+
+**API:**
+```cpp
+TadoAutoAdjust autoAdjust;
+autoAdjust.init();  // Load configs from NVS
+
+// Configure zone (called when mapping synced from server)
+autoAdjust.setConfig(zoneId, zoneName, deviceSerial, targetTemp, enabled, hysteresis);
+
+// Run control loop (call every 5 min with ESP32 temp and Tado zones)
+autoAdjust.update(esp32Temp, tadoZones, zoneCount);
+
+// Callback when offset needs update
+autoAdjust.setOffsetCallback([](const char* serial, float offset) {
+    tadoService->setDeviceOffset(serial, offset);
+});
+```
+
+**NVS storage:** Namespace `tado_auto`, keys `zone_0`, `zone_1`, etc.
+
+**Constants:**
+- `UPDATE_INTERVAL_MS = 300000` (5 min)
+- `MIN_OFFSET = -10.0f`, `MAX_OFFSET = 10.0f`
+- `AUTO_ADJUST_MAX_ZONES = 4`
 
 ## Gotchas
 
@@ -429,13 +522,17 @@ Displays:
 
 2. **API URLs differ**: User info from `my.tado.com/api/v2`, zone control from `hops.tado.com`.
 
-3. **Temperature clamping**: `adjustZoneTemperature()` clamps to 5-25C range.
+3. **Temperature clamping**: `adjustZoneTemperature()` clamps to 5-25C range, offset clamps to +/-10C.
 
 4. **Poll interval from server**: Device code response includes `interval` field - must respect it.
 
 5. **WiFi dependency**: All operations check `WiFi.status() == WL_CONNECTED` before proceeding.
 
 6. **State callbacks on I/O core**: Callbacks fire on Core 0; use queues to notify UI on Core 1.
+
+7. **Device serial required for offset**: `fetchDevices()` must be called to populate `TadoZoneData.device.serialNumber`.
+
+8. **Offset vs setpoint**: TadoAutoAdjust uses offset API (calibration), NOT setpoint changes. This preserves Tado schedules.
 
 ## Extension Points
 

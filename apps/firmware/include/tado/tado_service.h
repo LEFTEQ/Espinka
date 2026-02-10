@@ -119,6 +119,19 @@ public:
      */
     bool resumeSchedule(int32_t zoneId);
 
+    /**
+     * @brief Set temperature offset for a device
+     *
+     * Uses HOPS API to calibrate the device's temperature sensor.
+     * The offset is added to the device's raw reading.
+     * E.g., offset=+2 means if device reads 20°C, Tado shows 22°C.
+     *
+     * @param deviceSerial Device serial number (e.g., "VA1234567890")
+     * @param offset Temperature offset in Celsius (typically -10 to +10)
+     * @return true if offset was set successfully
+     */
+    bool setDeviceOffset(const char* deviceSerial, float offset);
+
     // Service control
 
     /**
@@ -214,6 +227,7 @@ private:
     // API methods
     bool fetchHomeId();
     bool fetchZones();
+    bool fetchDevices();
     bool sendManualControl(int32_t zoneId, float temp, int durationSeconds);
     bool sendResumeSchedule(int32_t zoneId);
 
@@ -227,6 +241,7 @@ private:
     bool httpsPost(const String& url, const String& body, String& response,
                    const char* contentType = "application/x-www-form-urlencoded");
     bool httpsPostJson(const String& url, const String& jsonBody, String& response);
+    bool httpsPatch(const String& url, const String& jsonBody, String& response);
     bool httpsDelete(const String& url);
 
     // State transition

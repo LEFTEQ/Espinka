@@ -582,19 +582,19 @@ void ioTask(void* parameter) {
     // Initialize Tado auto-adjust (uses ESP32 sensors to control Tado thermostats)
     tadoAutoAdjust = new TadoAutoAdjust();
 
-    // Set callback to adjust Tado temperature via TadoService
-    tadoAutoAdjust->setAdjustCallback([](int32_t zoneId, float newTarget) {
+    // Set callback to adjust temperature offset via TadoService
+    tadoAutoAdjust->setOffsetCallback([](const char* deviceSerial, float offset) {
         if (tadoService && tadoService->isConnected()) {
-            Serial.printf("[TadoAuto] Adjusting zone %ld to %.1f°C\n", zoneId, newTarget);
-            tadoService->setZoneTemperature(zoneId, newTarget);
+            Serial.printf("[TadoAuto] Setting device %s offset to %.1f°C\n", deviceSerial, offset);
+            tadoService->setDeviceOffset(deviceSerial, offset);
         }
     });
 
     // Set callback to publish status via MQTT (TODO: implement MQTT publishing)
     tadoAutoAdjust->setStatusCallback([](const AutoAdjustStatus& status) {
-        Serial.printf("[TadoAuto] Status: Zone %ld, Enabled=%s, Target=%.1f, ESP32=%.1f, Tado=%.1f\n",
-                      status.zoneId, status.enabled ? "yes" : "no",
-                      status.targetTemp, status.esp32Temp, status.tadoTarget);
+        Serial.printf("[TadoAuto] Status: Zone %ld (%s), ESP32=%.1f, Tado=%.1f, Offset=%.1f\n",
+                      status.zoneId, status.deviceSerial,
+                      status.esp32Temp, status.tadoTemp, status.currentOffset);
         // TODO: Publish via MQTT when MqttManager is integrated
     });
 
@@ -707,11 +707,20 @@ void ioTask(void* parameter) {
                     case TadoCommandType::SET_AUTO_ADJUST:
                         Serial.printf("[Tado] CMD: Set auto-adjust zone %ld, enabled=%s, target=%.1f\n",
                                       tadoCmd.zoneId, tadoCmd.autoAdjustEnabled ? "yes" : "no", tadoCmd.value);
-                        if (tadoAutoAdjust) {
+                        if (tadoAutoAdjust && tadoService) {
                             const AutoAdjustConfig* existing = tadoAutoAdjust->getConfig(tadoCmd.zoneId);
                             const char* zoneName = existing ? existing->zoneName : "Unknown";
-                            tadoAutoAdjust->setConfig(tadoCmd.zoneId, zoneName, tadoCmd.value,
-                                                       tadoCmd.autoAdjustEnabled, tadoCmd.hysteresis);
+                            // Find device serial from TadoService zones
+                            const char* deviceSerial = "";
+                            for (uint8_t i = 0; i < tadoService->getZoneCount(); i++) {
+                                const TadoZoneData& zone = tadoService->getZone(i);
+                                if (zone.id == tadoCmd.zoneId && strlen(zone.device.serialNumber) > 0) {
+                                    deviceSerial = zone.device.serialNumber;
+                                    break;
+                                }
+                            }
+                            tadoAutoAdjust->setConfig(tadoCmd.zoneId, zoneName, deviceSerial,
+                                                       tadoCmd.value, tadoCmd.autoAdjustEnabled, tadoCmd.hysteresis);
                         }
                         break;
 
@@ -719,9 +728,18 @@ void ioTask(void* parameter) {
                         Serial.printf("[Tado] CMD: Sync mapping zone %ld (%s), target=%.1f, auto=%s\n",
                                       tadoCmd.zoneId, tadoCmd.zoneName, tadoCmd.value,
                                       tadoCmd.autoAdjustEnabled ? "yes" : "no");
-                        if (tadoAutoAdjust) {
-                            tadoAutoAdjust->setConfig(tadoCmd.zoneId, tadoCmd.zoneName, tadoCmd.value,
-                                                       tadoCmd.autoAdjustEnabled, tadoCmd.hysteresis);
+                        if (tadoAutoAdjust && tadoService) {
+                            // Find device serial from TadoService zones
+                            const char* deviceSerial = "";
+                            for (uint8_t i = 0; i < tadoService->getZoneCount(); i++) {
+                                const TadoZoneData& zone = tadoService->getZone(i);
+                                if (zone.id == tadoCmd.zoneId && strlen(zone.device.serialNumber) > 0) {
+                                    deviceSerial = zone.device.serialNumber;
+                                    break;
+                                }
+                            }
+                            tadoAutoAdjust->setConfig(tadoCmd.zoneId, tadoCmd.zoneName, deviceSerial,
+                                                       tadoCmd.value, tadoCmd.autoAdjustEnabled, tadoCmd.hysteresis);
                         }
                         break;
                 }
@@ -739,9 +757,9 @@ void ioTask(void* parameter) {
         }
 
         // Update Tado auto-adjust control loop (runs internally at 5-minute intervals)
-        if (tadoAutoAdjust && sensorManager) {
-            float currentTemp = sensorManager->getTemperature();
-            tadoAutoAdjust->update(currentTemp);
+        if (tadoAutoAdjust && sensorManager && tadoService && tadoService->isConnected()) {
+            float esp32Temp = sensorManager->getTemperature();
+            tadoAutoAdjust->update(esp32Temp, tadoService->getZones(), tadoService->getZoneCount());
         }
 
         // Update MQTT client (handles connection and reconnection)

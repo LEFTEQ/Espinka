@@ -96,6 +96,7 @@ void TadoService::handleAuthenticating() {
         log("Authentication successful!");
         if (fetchHomeId()) {
             fetchZones();
+            fetchDevices();  // Get device serials for offset API
             _lastTokenRefresh = millis();
             _stateMachine.setState(TadoState::CONNECTED, "Connected");
         } else {
@@ -121,6 +122,7 @@ void TadoService::handleVerifying() {
     if (fetchHomeId()) {
         log("Token verification successful");
         fetchZones();
+        fetchDevices();  // Get device serials for offset API
         _lastTokenRefresh = millis();
         _stateMachine.setState(TadoState::CONNECTED, "Connected to Tado");
     } else {
@@ -437,6 +439,17 @@ bool TadoService::fetchZones() {
             zone.heatingPower = 0;
         }
 
+        // Initialize device as empty (will be populated by fetchDevices)
+        memset(&zone.device, 0, sizeof(zone.device));
+
+        // Preserve device info from previous zones if zone ID matches
+        for (uint8_t i = 0; i < _zoneCount; i++) {
+            if (_zones[i].id == zone.id && strlen(_zones[i].device.serialNumber) > 0) {
+                zone.device = _zones[i].device;
+                break;
+            }
+        }
+
         // Check if this zone changed
         if (newCount < _zoneCount) {
             const TadoZoneData& old = _zones[newCount];
@@ -468,6 +481,96 @@ bool TadoService::fetchZones() {
     }
 
     return true;
+}
+
+bool TadoService::fetchDevices() {
+    if (_homeId == 0) {
+        return false;
+    }
+
+    String url = String(HOPS_URL) + "/homes/" + String(_homeId) + "/roomsAndDevices";
+    String response;
+
+    if (!httpsGet(url, response)) {
+        log("Failed to fetch devices");
+        return false;
+    }
+
+    JsonDocument doc;
+    DeserializationError error = deserializeJson(doc, response);
+    if (error) {
+        logf("JSON parse error in fetchDevices: %s", error.c_str());
+        return false;
+    }
+
+    // Parse rooms array from response
+    JsonArray roomsArray = doc["rooms"].as<JsonArray>();
+    if (roomsArray.isNull()) {
+        // Try parsing as direct array (different API response format)
+        roomsArray = doc.as<JsonArray>();
+    }
+
+    int devicesFound = 0;
+
+    for (JsonObject roomObj : roomsArray) {
+        int32_t roomId = roomObj["id"].as<int32_t>();
+
+        // Find matching zone
+        TadoZoneData* zone = nullptr;
+        for (uint8_t i = 0; i < _zoneCount; i++) {
+            if (_zones[i].id == roomId) {
+                zone = &_zones[i];
+                break;
+            }
+        }
+
+        if (!zone) continue;
+
+        // Parse devices for this room
+        JsonArray devicesArray = roomObj["devices"].as<JsonArray>();
+        for (JsonObject deviceObj : devicesArray) {
+            // Look for the measuring device (or first device if none marked)
+            bool isMeasuring = deviceObj["currentTemperature"].is<JsonObject>() ||
+                               deviceObj["isMeasuringDevice"].as<bool>();
+
+            // Get serial number (try both field names)
+            String serial;
+            if (deviceObj.containsKey("serialNo")) {
+                serial = deviceObj["serialNo"].as<String>();
+            } else if (deviceObj.containsKey("serialNumber")) {
+                serial = deviceObj["serialNumber"].as<String>();
+            }
+
+            if (serial.length() > 0) {
+                // If this is the measuring device, or we don't have one yet, use it
+                if (isMeasuring || strlen(zone->device.serialNumber) == 0) {
+                    strncpy(zone->device.serialNumber, serial.c_str(),
+                            sizeof(zone->device.serialNumber) - 1);
+
+                    if (deviceObj.containsKey("deviceType")) {
+                        String type = deviceObj["deviceType"].as<String>();
+                        strncpy(zone->device.type, type.c_str(),
+                                sizeof(zone->device.type) - 1);
+                    }
+
+                    if (deviceObj.containsKey("temperatureOffset")) {
+                        zone->device.temperatureOffset =
+                            deviceObj["temperatureOffset"].as<float>();
+                    }
+
+                    zone->device.isMeasuringDevice = isMeasuring;
+                    devicesFound++;
+
+                    logf("Zone %s: device %s (offset: %.1f°C)",
+                         zone->name, zone->device.serialNumber,
+                         zone->device.temperatureOffset);
+                }
+            }
+        }
+    }
+
+    logf("Found %d measuring devices for %d zones", devicesFound, _zoneCount);
+    return devicesFound > 0;
 }
 
 bool TadoService::refreshZones() {
@@ -543,6 +646,35 @@ bool TadoService::sendResumeSchedule(int32_t zoneId) {
     }
 
     logf("Resumed schedule for zone %d", zoneId);
+    return true;
+}
+
+bool TadoService::setDeviceOffset(const char* deviceSerial, float offset) {
+    if (!deviceSerial || strlen(deviceSerial) == 0) {
+        log("ERROR: Invalid device serial for offset");
+        return false;
+    }
+
+    // Clamp offset to reasonable range (-10 to +10)
+    if (offset < -10.0f) offset = -10.0f;
+    if (offset > 10.0f) offset = 10.0f;
+
+    String url = String(HOPS_URL) + "/homes/" + String(_homeId) +
+                 "/roomsAndDevices/devices/" + String(deviceSerial);
+
+    JsonDocument doc;
+    doc["temperatureOffset"] = offset;
+
+    String body;
+    serializeJson(doc, body);
+
+    String response;
+    if (!httpsPatch(url, body, response)) {
+        logf("Failed to set offset for device %s", deviceSerial);
+        return false;
+    }
+
+    logf("Set offset for device %s to %.1f°C", deviceSerial, offset);
     return true;
 }
 
@@ -721,6 +853,37 @@ bool TadoService::httpsDelete(const String& url) {
     https.end();
 
     return (httpCode == 204 || httpCode == 200);
+}
+
+bool TadoService::httpsPatch(const String& url, const String& jsonBody, String& response) {
+    if (WiFi.status() != WL_CONNECTED) {
+        return false;
+    }
+
+    WiFiClientSecure client;
+    client.setInsecure();
+
+    HTTPClient https;
+    if (!https.begin(client, url)) {
+        return false;
+    }
+
+    https.setTimeout(REQUEST_TIMEOUT_MS);
+    https.addHeader("Content-Type", "application/json");
+    https.addHeader("Authorization", "Bearer " + _accessToken);
+
+    int httpCode = https.sendRequest("PATCH", jsonBody);
+
+    if (httpCode == HTTP_CODE_OK || httpCode == 204) {
+        response = https.getString();
+        https.end();
+        return true;
+    }
+
+    logf("HTTPS PATCH failed: %d", httpCode);
+    response = https.getString();
+    https.end();
+    return false;
 }
 
 void TadoService::onStateTransition(TadoState oldState, TadoState newState, const char* message) {
