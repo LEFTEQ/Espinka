@@ -26,7 +26,7 @@ ENV VITE_API_URL=$VITE_API_URL
 RUN pnpm exec nx run web:build
 
 # Production stage - nginx
-FROM nginx:alpine AS runner
+FROM nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8 AS runner
 
 # Copy built files
 COPY --from=builder /app/dist/apps/web /usr/share/nginx/html
